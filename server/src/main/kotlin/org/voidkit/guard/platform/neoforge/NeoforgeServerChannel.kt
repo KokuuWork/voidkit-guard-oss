@@ -27,6 +27,7 @@ class NeoforgeServerChannel(private val channel: SimpleChannel) : GChannel {
         if (sp.connection == null) return // 已断线的玩家：静默丢弃，不炸
         // 通道断了（极少见：玩家在登录阶段掉线）也不能炸业务线程
         runCatching {
+            if (!channel.isRemotePresent(sp.connection.connection)) return
             channel.send(PacketDistributor.PLAYER.with { sp }, GuardWirePayload(GuardWire(msgId, body)))
         }
     }

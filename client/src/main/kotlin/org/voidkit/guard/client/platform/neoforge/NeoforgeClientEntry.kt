@@ -65,13 +65,15 @@ class NeoforgeClientEntry {
                 .add()
 
             // index 1 = S→C：客户端只关心服务端发来的消息。
-            channel.messageBuilder(GuardWirePayload::class.java, 1, NetworkDirection.PLAY_TO_CLIENT)
-                .encoder { msg, buf -> GuardWirePayload.encode(msg, buf) }
-                .decoder { buf -> GuardWirePayload.decode(buf) }
-                .consumerMainThread { payload, _ -> GuardClient.handleIncoming(payload.wire) }
+            channel.messageBuilder(ServerRequest::class.java, 1, NetworkDirection.PLAY_TO_CLIENT)
+                .encoder { msg, buf -> GuardWirePayload.encode(msg.payload, buf) }
+                .decoder { buf -> ServerRequest(GuardWirePayload.decode(buf)) }
+                .consumerMainThread { payload, _ -> GuardClient.handleIncoming(payload.payload.wire) }
                 .add()
 
             GuardClientBootstrap.LOG.debug("VoidkitGuard 客户端 Agent 就绪")
         }
     }
 }
+
+private class ServerRequest(val payload: GuardWirePayload)

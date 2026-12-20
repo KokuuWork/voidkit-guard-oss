@@ -25,7 +25,7 @@ import org.voidkit.guard.platform.GuardPlatforms
  * `optional()` 标记，但**不需要** —— 实测（javap 核对过 Forge 补丁字节码）：
  * 客户端收到未注册频道的自定义载荷时 `NetworkHooks.onCustomPayload` 返回
  * false 后落入原版分支，原版对未知频道**静默忽略**。所以没装客户端 Agent 的
- * 玩家能正常连进来，然后被握手超时踢掉，全程不会看到任何与 guard 有关的提示。
+ * 无客户端时允许完成登录，之后由 Guard 会话策略决定是否继续放行。关闭 Guard 时，普通客户端可直接进入。
  *
  * ⚠️ Forge 1.20.1 的 @Mod 构造器注入只认 `(FMLJavaModLoadingContext)` 或无参
  *    （javap 核对 FMLModContainer.constructMod：先试单参 LoadingContext，
@@ -57,8 +57,8 @@ class NeoforgeServerEntry {
         val channel: SimpleChannel = NetworkRegistry.newSimpleChannel(
             GuardWirePayload.CHANNEL_ID,
             { GuardWirePayload.PROTOCOL_VERSION },
-            { it == GuardWirePayload.PROTOCOL_VERSION },
-            { it == GuardWirePayload.PROTOCOL_VERSION },
+            NetworkRegistry.acceptMissingOr { it == GuardWirePayload.PROTOCOL_VERSION },
+            NetworkRegistry.acceptMissingOr { it == GuardWirePayload.PROTOCOL_VERSION },
         )
 
         // 0. 游戏目录提供者（服务端游戏目录 = 服务端根目录）
@@ -71,25 +71,27 @@ class NeoforgeServerEntry {
         NeoforgeServerEvents.register()
 
         // 3. 网络载荷：C→S（index 0，服务端只收这个方向）
-        channel.messageBuilder(GuardWirePayload::class.java, 0, NetworkDirection.PLAY_TO_SERVER)
-            .encoder { msg, buf -> GuardWirePayload.encode(msg, buf) }
-            .decoder { buf -> GuardWirePayload.decode(buf) }
-            .consumerMainThread { payload, ctx ->
-                // consumerMainThread 已在主线程；execute 是幂等防御，统一线程纪律
-                val player = ctx.get().sender as? ServerPlayer ?: return@consumerMainThread
-                val h = GuardBootstrap.hub ?: return@consumerMainThread
-                h.server.execute {
-                    h.sessions.onMessage(NeoforgePlayer(player), payload.wire.id, payload.wire.body)
-                }
-            }
+        // SimpleChannel 按 Java 类型选择发包编号。两个方向不可共用注册类型。
+        channel.messageBuilder(ClientReply::class.java, 0, NetworkDirection.PLAY_TO_SERVER)
+            .encoder { msg, buf -> GuardWirePayload.encode(msg.payload, buf) }
+            .decoder { buf -> ClientReply(GuardWirePayload.decode(buf)) }
+            .consumerMainThread { payload, ctx -> receive(ctx.get().sender, payload.payload) }
             .add()
 
-        // 4. S→C（index 1）：服务端不「收」，但发送侧的编解码必须注册，
-        //    否则 PacketDistributor 发包时找不到 codec。
-        channel.messageBuilder(GuardWirePayload::class.java, 1, NetworkDirection.PLAY_TO_CLIENT)
+        // beta.1 客户端重复注册同一类型，回包实际使用了编号 1。
+        // 保留该编号双向兼容，两个入口都按真实发送者进入相同的会话校验。
+        channel.messageBuilder(GuardWirePayload::class.java, 1)
             .encoder { msg, buf -> GuardWirePayload.encode(msg, buf) }
             .decoder { buf -> GuardWirePayload.decode(buf) }
-            .consumerMainThread { _, _ -> }
+            .consumerMainThread { payload, ctx -> receive(ctx.get().sender, payload) }
             .add()
+    }
+
+    private class ClientReply(val payload: GuardWirePayload)
+
+    private fun receive(player: ServerPlayer?, payload: GuardWirePayload) {
+        if (player == null) return
+        val hub = GuardBootstrap.hub ?: return
+        hub.sessions.onMessage(NeoforgePlayer(player), payload.wire.id, payload.wire.body)
     }
 }

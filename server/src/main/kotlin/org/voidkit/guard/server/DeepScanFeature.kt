@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * ## 综合判定（[GuardVerdict]）
  *
- * 把所有线索汇成一份报告 + 一个结论：
+ * 把所有线索汇成一份报告 + 一个风险参考（需人工复核）：
  * 身份档案、握手结果、mod 清单与信号、硬件指纹、深度扫描、封禁历史。
  * 结论分四级：`clean / suspicious / likely / confirmed`，
  * 每条结论都带理由（哪条线索、加多少分），服主看报告就能判断，
@@ -65,16 +65,16 @@ class DeepScanFeature : GuardFeature() {
 
         val req = DeepScanReq(
             reqId = reqId,
-            scanIp = true,
+            scanIp = !hub.config.deepScanGameOnly,
+            scanProcesses = !hub.config.deepScanGameOnly,
             folderTargets = listOf("", "mods", "config", "logs", "versions", "screenshots"),
             heartbeat = true,
         )
         val body = hub.sessions.seal(s, GuardMsg.DEEP_SCAN_REQ, req.encode())
-        if (body == null) {
-            pending.remove(reqId)
+        if (body == null || runCatching { hub.channel.send(player, GuardMsg.DEEP_SCAN_REQ, body) }.isFailure) {
+            pending.remove(reqId)?.let { scanFailed(it, "send_failed") }
             return false
         }
-        hub.channel.send(player, GuardMsg.DEEP_SCAN_REQ, body)
         hub.audit(
             "deep_req", actor = admin, target = player.name, ip = player.ip,
             detail = mapOf("reqId" to reqId, "reason" to reason),
@@ -84,8 +84,9 @@ class DeepScanFeature : GuardFeature() {
 
     /** 客户端回传结果。 */
     fun handleResult(s: GuardSessions.Session, result: DeepScanResult) {
-        val p = pending.remove(result.reqId) ?: return
-        if (p.playerUuid != s.player.uuid) return
+        val p = pending[result.reqId] ?: return
+        if (p.playerUuid != s.player.uuid || !pending.remove(result.reqId, p)) return
+        if (System.currentTimeMillis() > p.deadline) return scanFailed(p, "timeout")
         lastResult[s.player.uuid] = result
 
         val confirmed = result.signals.filter { it.severity >= 2 }
@@ -97,7 +98,7 @@ class DeepScanFeature : GuardFeature() {
                 "folders" to result.folders.size,
                 "processes" to result.processes.size,
                 "suspiciousProcesses" to suspiciousProcs,
-                "rtt" to result.rttMs,
+                "scanDurationMs" to result.rttMs,
                 "signals" to result.signals.map { "${it.type}:${it.detail}" },
             ),
         )
@@ -108,7 +109,7 @@ class DeepScanFeature : GuardFeature() {
             if (confirmed.isNotEmpty()) {
                 hub.server.sendErr(admin, "深度扫描发现 ${confirmed.size} 个确证信号：${confirmed.joinToString("；") { it.detail }}")
             } else {
-                hub.server.sendOk(admin, "深度扫描完成：${result.ips.size} 个 IP、${result.folders.size} 个文件条目、RTT ${result.rttMs}ms")
+                hub.server.sendOk(admin, "深度扫描完成：${result.ips.size} 个 IP、${result.folders.size} 个文件条目、客户端扫描用时 ${result.rttMs}ms")
             }
         }
     }
@@ -118,7 +119,14 @@ class DeepScanFeature : GuardFeature() {
     override fun onSecond(server: net.minecraft.server.MinecraftServer) {
         if (!enabled) return
         val now = System.currentTimeMillis()
-        pending.values.removeAll { now > it.deadline }
+        for (p in pending.values) {
+            if (now > p.deadline && pending.remove(p.reqId, p)) scanFailed(p, "timeout")
+        }
+    }
+
+    private fun scanFailed(p: Pending, code: String) {
+        hub.audit("deep_failed", actor = p.admin, target = p.playerUuid, detail = mapOf("code" to code))
+        hub.server.playerByName(p.admin)?.let { hub.server.sendErr(it, "扫描未完成（$code），请勿依此判定") }
     }
 
     // ---------- 综合报告 ----------
@@ -230,7 +238,7 @@ class DeepScanFeature : GuardFeature() {
                 "player", name,
                 "level", r.level.name,
                 "levelDisplay", r.level.display,
-                "score", r.score,
+                "score", r.score, "reviewRequired", true,
                 "lines", ApiJson.arr(r.lines),
                 "reasons", ApiJson.arr(r.reasons),
                 "related", r.related?.map { hit ->
@@ -244,7 +252,7 @@ class DeepScanFeature : GuardFeature() {
                     ApiJson.obj(
                         "ips", ApiJson.arr(d.ips.map { "${it.iface}:${it.ip}${if (it.virtual) "(虚拟)" else ""}" }),
                         "files", ApiJson.arr(d.folders.map { "${it.dir}/${it.name}" }),
-                        "rttMs", d.rttMs,
+                        "rttMs", d.rttMs, "scanDurationMs", d.rttMs,
                     )
                 },
             )
@@ -276,8 +284,8 @@ object GuardVerdict {
     enum class Level(val display: String) {
         CLEAN("&a正常"),
         SUSPICIOUS("&e可疑"),
-        LIKELY("&6大概率作弊"),
-        CONFIRMED("&c确证作弊"),
+        LIKELY("&6高风险待复核"),
+        CONFIRMED("&c极高风险待复核"),
     }
 
     class Report(
@@ -392,7 +400,7 @@ object GuardVerdict {
                         badProcs.joinToString("；") { p -> p.name + (if (p.title.isNotBlank()) "（${p.title.take(30)}）" else "") }
                 )
             }
-            lines.add("深度扫描：&f${deep.ips.size}&7 个 IP｜&f${deep.folders.size}&7 个文件｜&f${deep.processes.size}&7 个进程｜RTT &f${deep.rttMs}ms")
+            lines.add("深度扫描：&f${deep.ips.size}&7 个 IP｜&f${deep.folders.size}&7 个文件｜&f${deep.processes.size}&7 个进程｜客户端扫描用时 &f${deep.rttMs}ms")
             val virtualVpn = deep.ips.count { it.virtual }
             if (virtualVpn > 0) lines.add("网络：&f$virtualVpn&7 个虚拟网卡 IP（VPN/容器痕迹，仅记录）")
         } else {
@@ -400,7 +408,7 @@ object GuardVerdict {
         }
         if (failCount > 0) {
             score += failCount * 10
-            reasons.add("历史校验失败 $failCount 次")
+            reasons.add("当前会话校验失败 $failCount 次")
         }
 
         // ---- 统计检测告警（疑似档：只加分引导人工复核，永不单独触发处置） ----
