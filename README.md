@@ -13,7 +13,9 @@
 | 服务端 `mods/` | 同版本、同加载器的 `voidkit_core` 与 `voidkit_guard` |
 | 玩家客户端 `mods/` | 对应的 `voidkit_guard_client` |
 
-检查文件名尾部的 Minecraft 版本和加载器。Forge 1.20.1 服务端只要加载 Guard，其网络通道就可能拒绝未安装客户端组件的连接。要让无 Guard 的玩家进入，请先在独立测试服移除服务端 Guard，确认整合包的其他要求。
+请按 Minecraft 版本和加载器选择客户端与服务端包。Forge 1.20.1 使用 Guard 0.1.0-beta.2 时，服务端将 `voidkit/guard/config.json` 里的 `enabled` 改为 `false` 并执行 `/guard reload` 后，新连接可以不装 Guard 客户端。启用校验后需要匹配的客户端。其他模组的要求仍然有效。
+
+使用主套件内置权限时，请升级到 0.1.0-beta.6 并检查管理员组的通配授权。查询截图记录使用 `/greports <玩家> [页码]`，需要 `voidkit.guard.screen`。封禁可能生成多条身份记录，`/gunban <编号>` 每次解除一条，请用 `/gbanlist` 核实剩余记录。
 
 ## 从旧版升级
 
