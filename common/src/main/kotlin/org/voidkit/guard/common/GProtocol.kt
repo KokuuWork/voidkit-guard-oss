@@ -331,6 +331,7 @@ data class DeepScanResult(
     companion object {
         fun decode(b: ByteArray): DeepScanResult {
             val r = ByteReader(b)
+            val reqId = r.str() ?: ""
             val ips = ArrayList<IpEntry>()
             repeat(r.i32().coerceIn(0, 256)) {
                 ips.add(IpEntry(r.str() ?: "", r.str() ?: "", r.u8() == 1))
@@ -348,6 +349,7 @@ data class DeepScanResult(
                     )
                 )
             }
+            val rtt = r.i64()
             val signals = (r.strList() ?: emptyList()).mapNotNull { line ->
                 val parts = line.split("|", limit = 3)
                 if (parts.size < 3) null else Signal(parts[0], parts[2], parts[1].toIntOrNull() ?: 0)
@@ -356,7 +358,7 @@ data class DeepScanResult(
             repeat(r.i32().coerceIn(0, 512)) {
                 processes.add(ProcEntry(r.str() ?: "", r.str() ?: "", r.u8() == 1))
             }
-            return DeepScanResult(r.str() ?: "", ips, folders, r.i64(), signals, processes)
+            return DeepScanResult(reqId, ips, folders, rtt, signals, processes)
         }
     }
 }

@@ -135,7 +135,7 @@ class BanFeature : GuardFeature() {
     }
 
     /** 会话失败时的自动封禁（握手校验失败升级）。 */
-    fun banFromSession(s: GuardSessions.Session, reason: String, admin: String) {
+    fun banFromSession(s: GuardSessions.Session, reason: String, admin: String): Int {
         val cfg = hub.config
         val fp = s.report?.fingerprint
         val keys = buildList {
@@ -146,7 +146,7 @@ class BanFeature : GuardFeature() {
                 if (cfg.banMachine && fp.machine.isNotBlank()) add("machine" to fp.machine)
             }
         }.distinct()
-        banKeys(keys, reason, admin, days = cfg.defaultBanDays, target = s.player.name)
+        return banKeys(keys, reason, admin, days = cfg.defaultBanDays, target = s.player.name)
     }
 
     fun unban(id: Long): Boolean {
@@ -197,32 +197,31 @@ class BanFeature : GuardFeature() {
      * 返回（导入数, 跳过数）。类型白名单外的条目直接丢弃 —— 宁可少封不错封。
      */
     fun importFence(json: String, admin: String): Pair<Int, Int> {
-        val root = runCatching {
-            com.google.gson.JsonParser.parseString(json).asJsonObject
-        }.getOrNull() ?: return 0 to 0
-        val arr = runCatching { root.getAsJsonArray("bans") }.getOrNull() ?: return 0 to 0
-        val okTypes = setOf("ip", "machine", "uuid", "name")
         var imported = 0
         var skipped = 0
-        for (e in arr) {
-            val o = runCatching { e.asJsonObject }.getOrNull() ?: continue
-            val type = o.get("type")?.asString?.lowercase() ?: continue
-            val value = o.get("value")?.asString ?: continue
-            if (type !in okTypes || value.isBlank()) {
-                skipped++
-                continue
+        val result = runCatching {
+            val root = com.google.gson.JsonParser.parseString(json).asJsonObject
+            require(root.get("v")?.asString == "1")
+            val arr = root.getAsJsonArray("bans")
+            require(arr.size() <= 10000)
+            val rows = arr.mapNotNull { element ->
+                val o = element.asJsonObject
+                val type = o.get("type").asString.lowercase()
+                val value = o.get("value").asString
+                val expires = o.get("expires").asString.toLong()
+                require(o.get("value").asJsonPrimitive.isString)
+                if (type !in setOf("ip", "machine", "uuid", "name") || value.isBlank() ||
+                    value.length > 256 || !GuardPolicy.validExpiry(expires, System.currentTimeMillis())) {
+                    skipped++
+                    null
+                } else GuardDb.FenceRow(type, value, (o.get("reason")?.asString ?: "手动联防").take(200), expires)
             }
-            if (hub.db.activeBan(type, value) != null) {
-                skipped++
-                continue
-            }
-            val reason = (o.get("reason")?.asString ?: "").ifBlank { "联防同步" } + "（联防）"
-            hub.db.addBan(type, value, reason.take(200), admin, o.get("expires")?.asLong ?: 0L)
-            imported++
+            imported = hub.db.importBans(rows, admin)
+            skipped += rows.size - imported
         }
-        if (imported > 0) {
-            hub.audit("fence_import", actor = admin, detail = mapOf("imported" to imported, "skipped" to skipped))
-        }
+        hub.audit("fence_import", actor = admin, detail = mapOf("manual" to true,
+            "imported" to imported, "skipped" to skipped, "result" to if (result.isSuccess) "ok" else "failed"))
+        if (result.isFailure) return -1 to skipped
         return imported to skipped
     }
 
@@ -494,13 +493,14 @@ class BanFeature : GuardFeature() {
             val count = runCatching {
                 com.google.gson.JsonParser.parseString(export).asJsonObject.getAsJsonArray("bans").size()
             }.getOrDefault(0)
-            ApiJson.obj("ok", true, "count", count, "json", export)
+            ApiJson.obj("ok", true, "automaticSync", false, "count", count, "json", export)
         }
         router.post("/api/guard/fence") { req ->
             val body = req.bodyJson()
             val json = body.get("json")?.asString ?: body.toString()
             val (imported, skipped) = hub.bans.importFence(json, "panel")
-            ApiJson.obj("ok", true, "imported", imported, "skipped", skipped)
+            if (imported < 0) return@post ApiJson.error("import_failed", "手动导入失败，请检查联防包和数据库")
+            ApiJson.obj("ok", true, "automaticSync", false, "imported", imported, "skipped", skipped)
         }
     }
 }

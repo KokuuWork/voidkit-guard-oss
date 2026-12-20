@@ -33,8 +33,7 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * - **冷却 + 串行**：同一玩家两次截屏有间隔（默认 60s），进行中的请求不重复发 ——
  *   反作弊是长期工作，不是骚扰工具。
- * - **先取证后踢**：校验失败时 `GuardSessions.fail` 会先调 [request] 再踢，
- *   截图失败不影响踢人（取证是尽力而为）。
+ * - 仅管理员手动向已验证的会话请求截屏。
  * - **落盘不进库**：PNG 存文件系统，库里只存路径+元数据。几十字节的审计行
  *   比几 MB 的图片行好备份好查询。
  */
@@ -63,41 +62,6 @@ class ScreenshotFeature : GuardFeature() {
     /** 每个玩家上次截屏时间（冷却用）。 */
     private val lastShot = ConcurrentHashMap<String, Long>()
 
-    /** 连拍队列：异常取证用（静默、无提示）。 */
-    private class Burst(
-        val playerUuid: String,
-        var remaining: Int,
-        val intervalMs: Long,
-        val reason: String,
-        val admin: String,
-        val expireAt: Long,
-    ) {
-        var nextAt: Long = 0L
-    }
-
-    private val bursts = ConcurrentHashMap<String, Burst>()
-
-    /**
-     * 异常时的连续抓拍：静默连拍 N 张。
-     *
-     * 单张截图容易刚好拍到加载界面，或者被 Alt+Tab 躲掉；连拍覆盖
-     * 「发现被抓 → 切窗口」的时间差。auto 取证不走冷却、不出提示，
-     * 玩家侧唯一的感知是网络卡了一下下。
-     */
-    fun requestBurst(player: GPlayer, reason: String, admin: String, session: GuardSessions.Session) {
-        val cfg = hub.config
-        if (!enabled || !cfg.screenshotEnabled || !cfg.screenshotBurstOnFail) return
-        if (session.state != GuardSessions.State.VERIFIED) return
-        bursts[player.uuid] = Burst(
-            playerUuid = player.uuid,
-            remaining = cfg.screenshotBurstCount.coerceIn(1, 10),
-            intervalMs = cfg.screenshotBurstIntervalMs.toLong(),
-            reason = reason,
-            admin = admin,
-            expireAt = System.currentTimeMillis() + 30_000L,
-        )
-    }
-
     // ---------- 请求 ----------
 
     /**
@@ -108,7 +72,7 @@ class ScreenshotFeature : GuardFeature() {
      */
     fun request(player: GPlayer, reason: String, admin: String, session: GuardSessions.Session? = null): Boolean {
         val cfg = hub.config
-        if (!enabled || !cfg.screenshotEnabled) return false
+        if (!enabled || !cfg.screenshotEnabled || admin == "auto") return false
 
         val s = session ?: hub.sessions.session(player.uuid)
         if (s == null || s.state != GuardSessions.State.VERIFIED) {
@@ -153,11 +117,10 @@ class ScreenshotFeature : GuardFeature() {
             chunkSize = cfg.screenshotChunkSize,
         )
         val body = hub.sessions.seal(s, GuardMsg.SCREEN_REQ, req.encode())
-        if (body == null) {
-            pending.remove(reqId)
+        if (body == null || runCatching { hub.channel.send(player, GuardMsg.SCREEN_REQ, body) }.isFailure) {
+            pending.remove(reqId)?.let { failed(it, "send_failed") }
             return false
         }
-        hub.channel.send(player, GuardMsg.SCREEN_REQ, body)
         hub.audit(
             "screen_req", actor = admin, target = player.name, ip = player.ip,
             detail = mapOf("reqId" to reqId, "reason" to reason),
@@ -171,8 +134,9 @@ class ScreenshotFeature : GuardFeature() {
     fun handleChunk(s: GuardSessions.Session, chunk: ScreenChunk) {
         val asm = pending[chunk.reqId] ?: return // 旧请求/陌生请求：丢弃
         if (asm.player.uuid != s.player.uuid) return // 张冠李戴：丢弃
-        if (chunk.total !in 1..512) {
-            pending.remove(chunk.reqId)
+        if (chunk.total !in 1..512 || chunk.index !in 0 until chunk.total ||
+            (asm.total != 0 && chunk.total != asm.total)) {
+            pending.remove(chunk.reqId)?.let { failed(it, "invalid_chunk") }
             return
         }
         synchronized(asm) {
@@ -200,12 +164,19 @@ class ScreenshotFeature : GuardFeature() {
                 out.toByteArray()
             } else null
         } ?: return
-        pending.remove(asm.reqId)
-        finish(asm, complete)
+        if (!pending.remove(asm.reqId, asm)) return
+        runCatching { finish(asm, complete) }.onFailure { failed(asm, "storage_error") }
+    }
+
+    private fun failed(asm: Assembly, code: String) {
+        hub.audit("screen_failed", actor = asm.admin, target = asm.player.name,
+            detail = mapOf("reqId" to asm.reqId, "code" to code))
+        hub.server.playerByName(asm.admin)?.let { hub.server.sendErr(it, "截屏未完成（$code），请勿依此判定") }
     }
 
     private fun finish(asm: Assembly, png: ByteArray) {
         val cfg = hub.config
+        val dims = readPngSize(png) ?: return failed(asm, "invalid_png")
         val root = ConfigFiles.resolve(cfg.screenshotDir)
         val day = SimpleDateFormat("yyyy-MM").format(Date())
         val dir = File(root.toFile(), day)
@@ -213,19 +184,19 @@ class ScreenshotFeature : GuardFeature() {
         val name = "${asm.player.name}_${SimpleDateFormat("yyyyMMdd_HHmmss").format(Date())}.png"
         val file = File(dir, name)
         runCatching { file.writeBytes(png) }.onFailure {
+            failed(asm, "write_failed")
             hub.logWarn("guard: 截屏落盘失败 ${file}: ${it.message}")
             return
         }
 
-        val dims = readPngSize(png)
         hub.db.addScreenshot(
             t = System.currentTimeMillis(),
             player = asm.player.name,
             uuid = asm.player.uuid,
             reqId = asm.reqId,
             path = file.toPath().toAbsolutePath().toString(),
-            width = dims?.first ?: 0,
-            height = dims?.second ?: 0,
+            width = dims.first,
+            height = dims.second,
             bytes = png.size.toLong(),
             reason = asm.reason,
             admin = asm.admin,
@@ -265,6 +236,7 @@ class ScreenshotFeature : GuardFeature() {
             val asm = it.next()
             if (now > asm.deadline) {
                 it.remove()
+                hub.server.playerByName(asm.admin)?.let { admin -> hub.server.sendErr(admin, "手动截屏已超时，未收到完整结果") }
                 hub.audit(
                     "screen_timeout", actor = asm.admin, target = asm.player.name, ip = asm.player.ip,
                     detail = mapOf("reqId" to asm.reqId, "got" to asm.received, "total" to asm.total),
@@ -272,37 +244,6 @@ class ScreenshotFeature : GuardFeature() {
             }
         }
 
-        // 随机抽查（默认关）：每 30 秒掷一次，5% 概率
-        if (hub.config.screenshotSpotCheck && now % 30_000L < 1000L) {
-            for (s in hub.sessions.all()) {
-                if (s.state != GuardSessions.State.VERIFIED) continue
-                if (kotlin.random.Random.nextInt(100) < 5) {
-                    request(s.player, "随机抽查", admin = "auto", session = s)
-                }
-            }
-        }
-
-        // 连拍队列：到点就发，被占用就 500ms 后重试
-        val it2 = bursts.values.iterator()
-        while (it2.hasNext()) {
-            val b = it2.next()
-            if (now > b.expireAt || b.remaining <= 0) {
-                it2.remove()
-                continue
-            }
-            if (now < b.nextAt) continue
-            // 注意：continue 不能写在 run{} 内联 lambda 里（Kotlin 2.2 才放开），
-            // 所以先取会话再判断
-            val session = hub.sessions.session(b.playerUuid)
-            if (session == null || session.state != GuardSessions.State.VERIFIED) {
-                it2.remove()
-                continue
-            }
-            val sent = request(session.player, b.reason, admin = b.admin, session = session)
-            b.remaining--
-            b.nextAt = now + if (sent) b.intervalMs else 500L
-            if (b.remaining <= 0) it2.remove()
-        }
     }
 
     // ---------- 命令 ----------

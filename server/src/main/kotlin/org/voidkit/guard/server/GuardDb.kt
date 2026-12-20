@@ -276,7 +276,7 @@ class GuardDb(private val dbPath: Path) : AutoCloseable {
                 runOp(op)
                 op = writeQueue.poll()
             }
-            drainAudit()
+            while (auditQueue.isNotEmpty()) drainAudit()
         }
     }
 
@@ -311,7 +311,10 @@ class GuardDb(private val dbPath: Path) : AutoCloseable {
             writerConn.commit()
             written.addAndGet(batch.size.toLong())
         } catch (t: Throwable) {
+            dropped.addAndGet(batch.size.toLong())
             LOG.warn("审计批量写入失败：{}", t.message)
+            batch.filter { it.type.startsWith("whitelist_") || it.type == "guard_fail" || it.type == "fence_import" }
+                .forEach { LOG.warn("guard fallback {} {} {} {}", it.type, it.actor, it.target, it.detail) }
             runCatching { writerConn.rollback() }
         } finally {
             runCatching { writerConn.autoCommit = true }
@@ -343,6 +346,43 @@ class GuardDb(private val dbPath: Path) : AutoCloseable {
     // ---------------- 封禁 ----------------
 
     /** 添加一条封禁。返回新行 id。 */
+    data class FenceRow(val type: String, val value: String, val reason: String, val expires: Long)
+
+    fun importBans(rows: List<FenceRow>, admin: String): Int = writeAsync { conn ->
+        val now = System.currentTimeMillis()
+        val previous = conn.autoCommit
+        conn.autoCommit = false
+        try {
+            val count = conn.prepareStatement(
+                "INSERT INTO bans(key_type,key_value,reason,admin,created,expires) " +
+                    "SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM bans WHERE key_type=? AND key_value=? AND (expires=0 OR expires>?))"
+            ).use { ps ->
+                var changed = 0
+                for (row in rows) {
+                    if (!GuardPolicy.validExpiry(row.expires, now)) continue
+                    ps.setString(1, row.type)
+                    ps.setString(2, row.value)
+                    ps.setString(3, row.reason)
+                    ps.setString(4, admin)
+                    ps.setLong(5, now)
+                    ps.setLong(6, row.expires)
+                    ps.setString(7, row.type)
+                    ps.setString(8, row.value)
+                    ps.setLong(9, now)
+                    changed += ps.executeUpdate()
+                }
+                changed
+            }
+            conn.commit()
+            count
+        } catch (e: Exception) {
+            conn.rollback()
+            throw e
+        } finally {
+            conn.autoCommit = previous
+        }
+    }.get(15, TimeUnit.SECONDS)
+
     fun addBan(keyType: String, keyValue: String, reason: String, admin: String, expiresAt: Long): Long =
         writeAsync { conn ->
             conn.prepareStatement(

@@ -16,7 +16,7 @@ ext {
     // 'beta0.1' 这类非数字开头形式（InvalidModFileException: Illegal version
     // number，整个 jar 被跳过不加载，已实测复现）。人类命名 beta0.1 只出现在
     // release title / notes，不进版本号。
-    guardVersion = '0.1.0-beta.1'
+    guardVersion = '0.1.0-beta.2'
     guardGroup = 'org.voidkit'
     guardAuthors = 'Kokuu Studio'
     guardLicense = 'MIT'
@@ -298,4 +298,14 @@ project(':client') {
             ])
         }
     }
+}
+
+project(':server') {
+    dependencies {
+        testImplementation platform('org.junit:junit-bom:5.10.2')
+        testImplementation 'org.junit.jupiter:junit-jupiter'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+    sourceSets.test.runtimeClasspath += sourceSets.main.compileClasspath
+    tasks.named('test') { useJUnitPlatform() }
 }

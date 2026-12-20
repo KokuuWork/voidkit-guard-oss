@@ -58,8 +58,8 @@ object GuardClient {
             .append(net.minecraft.network.chat.Component.literal("[安全校验] ").withStyle(net.minecraft.ChatFormatting.DARK_AQUA))
             .append(
                 net.minecraft.network.chat.Component.literal(
-                    "本服务器启用了反作弊组件：将采集硬件指纹（机器码/网卡，仅加密哈希）" +
-                        "与模组清单用于封禁作弊者；管理员可对你的客户端截屏取证。继续游戏视为知悉。"
+                    "本服务器启用了 Guard：将采集硬件指纹哈希" +
+                        "、运行环境和模组清单。管理员可手动请求游戏截图或游戏目录清单，另可配置 IP 和进程信息。"
                 ).withStyle(net.minecraft.ChatFormatting.GRAY)
             )
         Minecraft.getInstance().execute {

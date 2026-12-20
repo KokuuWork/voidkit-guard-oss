@@ -93,6 +93,9 @@ class GuardConfig {
 
     var screenshotEnabled: Boolean = true
 
+    /** 默认仅请求游戏目录信息，避免无意收集其他窗口或本机网络信息。 */
+    var deepScanGameOnly: Boolean = true
+
     /** 同一玩家两次截屏的最小间隔（秒）。防骚扰。 */
     var screenshotCooldownSeconds: Int = 60
 
@@ -104,7 +107,7 @@ class GuardConfig {
     var screenshotChunkSize: Int = 24576
 
     /** 校验失败时，踢/封之前先截图取证一张。 */
-    var screenshotAutoOnFail: Boolean = true
+    var screenshotAutoOnFail: Boolean = false
 
     /** 随机抽查：按概率对在线玩家突然截屏（默认关，零配置不扰民）。 */
     var screenshotSpotCheck: Boolean = false
@@ -115,7 +118,7 @@ class GuardConfig {
      * 单张截图容易刚好拍到加载界面或者被 Alt+Tab 躲掉；连拍能覆盖
      * 「发现被抓 → 切窗口」的时间差。全程无闪光无提示，玩家侧零感知。
      */
-    var screenshotBurstOnFail: Boolean = true
+    var screenshotBurstOnFail: Boolean = false
     var screenshotBurstCount: Int = 3
     var screenshotBurstIntervalMs: Int = 2000
 
@@ -143,7 +146,7 @@ class GuardConfig {
     var rechallengeFullRescan: Boolean = true
 
     /** 复检时随机截图概率（0-100）。作弊进行时的客户端大概率挂着 overlay。 */
-    var rechallengeScreenshotChance: Int = 20
+    var rechallengeScreenshotChance: Int = 0
 
     // ---------- 反侦察（静默） ----------
 
@@ -300,7 +303,11 @@ class GuardConfig {
         rechallengeMinSeconds = rechallengeMinSeconds.coerceIn(30, 86400)
         rechallengeMaxSeconds = rechallengeMaxSeconds.coerceIn(rechallengeMinSeconds, 86400)
         rechallengeGraceSeconds = rechallengeGraceSeconds.coerceIn(10, 300)
-        rechallengeScreenshotChance = rechallengeScreenshotChance.coerceIn(0, 100)
+        rechallengeScreenshotChance = 0
+        screenshotAutoOnFail = false
+        screenshotBurstOnFail = false
+        screenshotSpotCheck = false
+        hashlockRequireReview = true
         screenshotCooldownSeconds = screenshotCooldownSeconds.coerceIn(0, 86400)
         screenshotMaxWidth = screenshotMaxWidth.coerceIn(320, 7680)
         screenshotMaxHeight = screenshotMaxHeight.coerceIn(240, 4320)
@@ -358,9 +365,9 @@ object GuardComments {
         "rechallengeMaxSeconds" to "复检间隔上限（秒），实际在区间内随机",
         "rechallengeGraceSeconds" to "复检宽限期（秒），比进服宽限期长（全量重扫要时间）",
         "rechallengeFullRescan" to "复检时强制全量重扫 mod 哈希（防改文件保留时间戳）",
-        "rechallengeScreenshotChance" to "复检时随机截图概率（%）",
-        "hashlockAutoLearn" to "哈希锁：首个干净清单自动成为白名单基线（服主审核后生效）",
-        "hashlockRequireReview" to "待审白名单条目是否拦截（false=自动放行）",
+        "rechallengeScreenshotChance" to "旧配置兼容项，自动截屏已禁用",
+        "hashlockAutoLearn" to "哈希锁：未知模组只加入待审，须管理员批准",
+        "hashlockRequireReview" to "兼容旧配置，待审条目始终拦截",
         "collectMachine" to "采集主板/系统机器码哈希（只上传哈希，原文不出客户端）",
         "hashSalt" to "指纹加盐：不同盐下哈希不同，库泄露也无法跨服关联。改盐会使历史指纹全部失效",
         "requireFingerprint" to "强制要求回传指纹。false=采集失败也不卡进服",
@@ -373,9 +380,9 @@ object GuardComments {
         "screenshotMaxWidth" to "截屏压缩最大宽",
         "screenshotMaxHeight" to "截屏压缩最大高",
         "screenshotChunkSize" to "截屏分片大小（字节）",
-        "screenshotAutoOnFail" to "校验失败时先截图取证再踢/封",
-        "screenshotSpotCheck" to "随机抽查在线玩家（默认关）",
-        "screenshotBurstOnFail" to "校验失败时连续抓拍（静默连拍取证）",
+        "screenshotAutoOnFail" to "旧配置兼容项，自动截屏已禁用",
+        "screenshotSpotCheck" to "旧配置兼容项，自动截屏已禁用",
+        "screenshotBurstOnFail" to "旧配置兼容项，自动截屏已禁用",
         "screenshotBurstCount" to "连拍张数（1-10）",
         "screenshotBurstIntervalMs" to "连拍间隔（毫秒）",
         "stealthSilentClient" to "客户端行为静默：不弹提示、不打 info 日志",
@@ -406,11 +413,44 @@ object GuardStore {
     var config: GuardConfig = GuardConfig()
         private set
 
-    fun load(): GuardConfig {
-        config = ConfigFiles.load(GuardConfig.FILE, GuardComments.CONFIG) { GuardConfig() }
-        config.normalize()
-        return config
+    @Synchronized fun load(reload: Boolean = false): GuardConfig {
+        val path = ConfigFiles.resolve(GuardConfig.FILE)
+        val fresh = java.nio.file.Files.notExists(path)
+        val next = if (fresh) GuardConfig() else {
+            val json = org.voidkit.core.util.CommentedJson.stripComments(java.nio.file.Files.readString(path))
+            requireNotNull(com.google.gson.Gson().fromJson(json, GuardConfig::class.java))
+        }
+        next.normalize()
+        if (reload) {
+            require(next.databaseFile == config.databaseFile && next.hashSalt == config.hashSalt &&
+                next.serverKeyFile == config.serverKeyFile) { "数据库、盐或密钥变更需停服核对" }
+        }
+        val salt = GuardPolicy.salt(next.hashSalt, !java.nio.file.Files.notExists(ConfigFiles.resolve(next.databaseFile)))
+        if (fresh || salt != next.hashSalt) {
+            next.hashSalt = salt
+            persist(next)
+        }
+        config = next
+        return next
     }
 
-    fun save() = ConfigFiles.save(GuardConfig.FILE, config, GuardComments.CONFIG)
+    private fun persist(next: GuardConfig) {
+        val path = ConfigFiles.resolve(GuardConfig.FILE)
+        val json = org.voidkit.core.util.CommentedJson.write(com.google.gson.Gson().toJsonTree(next), GuardComments.CONFIG)
+        val tmp = java.nio.file.Files.createTempFile(java.nio.file.Files.createDirectories(path.parent), "guard-", ".tmp")
+        try {
+            java.nio.file.Files.writeString(tmp, json)
+            java.nio.file.Files.move(tmp, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            runCatching { java.nio.file.Files.deleteIfExists(tmp) }
+        }
+    }
+
+    @Synchronized fun setMode(mode: IntegrityMode) {
+        val next = com.google.gson.Gson().run { fromJson(toJson(config), GuardConfig::class.java) }
+        next.integrityMode = mode.id
+        persist(next)
+        config.integrityMode = mode.id
+    }
 }

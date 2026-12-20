@@ -30,7 +30,7 @@ class ForgeServerChannel(private val channel: SimpleChannel) : GChannel {
     override fun send(player: GPlayer, msgId: String, body: ByteArray) {
         val sp = (player as? ForgePlayer)?.unwrap() ?: return
         val conn = sp.connection ?: return // 已断线的玩家：静默丢弃，不炸
-        if (conn == null) return
+        if (!channel.isRemotePresent(conn.connection)) return
         channel.send(ForgeWirePayload(GuardWire(msgId, body)), PacketDistributor.PLAYER.with(sp))
     }
 
