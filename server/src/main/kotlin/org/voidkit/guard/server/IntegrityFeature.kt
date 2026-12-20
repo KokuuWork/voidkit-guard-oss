@@ -65,9 +65,21 @@ class IntegrityFeature : GuardFeature() {
     // ---------- 重载 ----------
 
     override fun onReload(server: net.minecraft.server.MinecraftServer) {
-        hub.config = GuardStore.load()
-        hub.whitelist.load()
-        hub.logInfo("guard: 配置与白名单已重载")
+        reloadGuard("system")
+    }
+
+    private fun reloadGuard(actor: String): Boolean {
+        val result = runCatching {
+            hub.whitelist.reloadWith { hub.config = GuardStore.load(reload = true) }
+        }
+        hub.audit("whitelist_reload", actor, detail = mapOf("count" to hub.whitelist.entries.size,
+            "result" to if (result.isSuccess) "loaded" else "failed"))
+        if (result.isFailure) {
+            hub.logWarn("guard: 重载失败，保留原状态，请检查配置、盐及白名单")
+            return false
+        }
+        hub.logInfo("guard: 已重载")
+        return true
     }
 
     // ---------- 命令 ----------
@@ -164,17 +176,22 @@ class IntegrityFeature : GuardFeature() {
 
     private fun modeCmd(source: CommandSourceStack, mode: String): Int {
         val m = IntegrityMode.from(mode)
-        hub.config.integrityMode = m.id
-        GuardStore.save()
+        if (!mode.equals(m.id, true) || runCatching { GuardStore.setMode(m) }.isFailure) {
+            Msg.err(source, "模式无效或保存失败，原模式未变")
+            return 0
+        }
         Msg.ok(source, "完整性模式已切换为：${m.display}")
         if (m == IntegrityMode.HASH_LOCK && hub.whitelist.entries.isEmpty()) {
-            Msg.info(source, "白名单是空的 —— 已开启自动学习：首个玩家的清单会成为基线（待审）")
+            Msg.info(source, if (hub.config.hashlockAutoLearn) "空名单仅收集待审项，批准后方可进入" else "空名单且未开启学习，请先在 smart 模式手动学习并审核")
         }
         return 1
     }
 
     private fun reloadCmd(source: CommandSourceStack): Int {
-        onReload(hub.server.let { org.voidkit.core.api.VoidkitServer.require() })
+        if (!reloadGuard(source.player?.gameProfile?.name ?: "console")) {
+            Msg.err(source, "重载失败，检查配置、盐及白名单，原状态保留")
+            return 0
+        }
         Msg.ok(source, "guard 配置与白名单已重载")
         return 1
     }
@@ -193,7 +210,7 @@ class IntegrityFeature : GuardFeature() {
             return 0
         }
         Msg.ok(source, "已导出活跃封禁到 ${file.toAbsolutePath()}")
-        Msg.text(source, "&7拷到目标服的 &fguard/fence-import.json&7 后在那边执行 &f/guard fence import")
+        Msg.text(source, "&7不会自动同步。拷到目标服的 &fguard/fence-import.json&7 后在那边执行 &f/guard fence import")
         return 1
     }
 
@@ -211,7 +228,11 @@ class IntegrityFeature : GuardFeature() {
         }
         val admin = source.player?.gameProfile?.name ?: "console"
         val (imported, skipped) = hub.bans.importFence(json, admin)
-        Msg.ok(source, "联防导入完成：新增 $imported 条，跳过 $skipped 条（已存在或不认识的类型）")
+        if (imported < 0) {
+            Msg.err(source, "手动导入失败，请核对联防包和审计记录")
+            return 0
+        }
+        Msg.ok(source, "手动联防导入完成：新增 $imported 条，跳过 $skipped 条（已存在或不认识的类型）")
         return 1
     }
 
@@ -297,8 +318,13 @@ class IntegrityFeature : GuardFeature() {
     }
 
     private fun wlApprove(source: CommandSourceStack, modId: String): Int {
-        if (modId.equals("all", ignoreCase = true)) return wlApproveAll(source)
-        val n = hub.whitelist.approve(modId)
+        val n = hub.changeWhitelist("approve", source.player?.gameProfile?.name ?: "console", modId) {
+            hub.whitelist.approve(modId)
+        }
+        if (n < 0) {
+            Msg.err(source, "白名单未更改，请检查条目、容量和文件权限")
+            return 0
+        }
         return if (n > 0) {
             Msg.ok(source, "已批准 $modId（$n 个版本）")
             1
@@ -309,7 +335,13 @@ class IntegrityFeature : GuardFeature() {
     }
 
     private fun wlApproveAll(source: CommandSourceStack): Int {
-        val n = hub.whitelist.approveAll()
+        val n = hub.changeWhitelist("approve_all", source.player?.gameProfile?.name ?: "console", "*") {
+            hub.whitelist.approveAll()
+        }
+        if (n < 0) {
+            Msg.err(source, "白名单未更改，请检查条目、容量和文件权限")
+            return 0
+        }
         return if (n > 0) {
             Msg.ok(source, "已批准全部 $n 个待审条目")
             1
@@ -320,7 +352,13 @@ class IntegrityFeature : GuardFeature() {
     }
 
     private fun wlRemove(source: CommandSourceStack, modId: String): Int {
-        val n = hub.whitelist.remove(modId)
+        val n = hub.changeWhitelist("remove", source.player?.gameProfile?.name ?: "console", modId) {
+            hub.whitelist.remove(modId)
+        }
+        if (n < 0) {
+            Msg.err(source, "白名单未更改，请检查条目、容量和文件权限")
+            return 0
+        }
         return if (n > 0) {
             Msg.ok(source, "已从白名单移除 $modId（$n 个版本）")
             1
@@ -333,11 +371,18 @@ class IntegrityFeature : GuardFeature() {
     private fun wlLearn(source: CommandSourceStack, player: String): Int {
         val s = hub.sessions.all().firstOrNull { it.player.name.equals(player, ignoreCase = true) }
         val report = s?.report
-        if (report == null) {
+        if (report == null || s?.state != GuardSessions.State.VERIFIED) {
+            hub.changeWhitelist("learn", source.player?.gameProfile?.name ?: "console", player) { error("unverified") }
             Msg.err(source, "玩家 $player 不在线或尚未通过校验（没有可学习的报告）")
             return 0
         }
-        val n = hub.whitelist.learn(report)
+        val n = hub.changeWhitelist("learn", source.player?.gameProfile?.name ?: "console", player) {
+            hub.whitelist.learn(report)
+        }
+        if (n < 0) {
+            Msg.err(source, "白名单未更改，请检查条目、容量和文件权限")
+            return 0
+        }
         Msg.ok(source, "已从 $player 的清单学习 $n 个新条目（待审）")
         return 1
     }
@@ -379,13 +424,13 @@ class IntegrityFeature : GuardFeature() {
             val json = req.bodyJson()
             val mode = json.get("mode")?.asString ?: return@post ApiJson.error("bad_request", "缺少 mode")
             val m = IntegrityMode.from(mode)
-            hub.config.integrityMode = m.id
-            GuardStore.save()
+            if (!mode.equals(m.id, true) || runCatching { GuardStore.setMode(m) }.isFailure)
+                return@post ApiJson.error("mode_failed", "模式无效或保存失败，原模式未变")
             ApiJson.ok("模式已切换为 ${m.display}")
         }
 
         router.post("/api/guard/reload") { _ ->
-            onReload(org.voidkit.core.api.VoidkitServer.require())
+            if (!reloadGuard("panel")) return@post ApiJson.error("reload_failed", "重载失败，检查配置、盐及白名单")
             ApiJson.ok("已重载")
         }
 
@@ -457,14 +502,12 @@ class IntegrityFeature : GuardFeature() {
         router.post("/api/guard/whitelist/approve") { req ->
             val json = req.bodyJson()
             val modId = json.get("modId")?.asString?.takeIf { it.isNotBlank() }
-            val all = json.get("all")?.asBoolean == true
-            val n = when {
-                all -> hub.whitelist.approveAll()
-                modId != null -> hub.whitelist.approve(modId)
-                else -> return@post ApiJson.error("bad_request", "缺少 modId 或 all")
+            val all = json.get("all")?.let { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean } == true
+            val n = hub.changeWhitelist(if (all) "approve_all" else "approve", "panel", if (all) "*" else modId.orEmpty()) {
+                require(!all || modId == null)
+                if (all) hub.whitelist.approveAll() else hub.whitelist.approve(requireNotNull(modId))
             }
-            // 只在真的改了东西时记审计：批 0 条不算一次有效操作，免得审计里全是噪声。
-            if (n > 0) hub.audit("whitelist_approve", actor = "panel")
+            if (n < 0) return@post ApiJson.error("whitelist_failed", "检查 modId 和白名单文件权限")
             ApiJson.obj("ok", true, "approved", n)
         }
 
@@ -475,9 +518,10 @@ class IntegrityFeature : GuardFeature() {
         router.post("/api/guard/whitelist/remove") { req ->
             val json = req.bodyJson()
             val modId = json.get("modId")?.asString?.takeIf { it.isNotBlank() }
-                ?: return@post ApiJson.error("bad_request", "缺少 modId")
-            val n = hub.whitelist.remove(modId)
-            if (n > 0) hub.audit("whitelist_remove", actor = "panel")
+            val n = hub.changeWhitelist("remove", "panel", modId.orEmpty()) {
+                hub.whitelist.remove(requireNotNull(modId))
+            }
+            if (n < 0) return@post ApiJson.error("whitelist_failed", "检查 modId 和白名单文件权限")
             ApiJson.obj("ok", true, "removed", n)
         }
     }

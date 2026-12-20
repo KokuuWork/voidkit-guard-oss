@@ -166,11 +166,18 @@ object DeepScanner {
     private fun listFolders(targets: List<String>): List<FolderEntry> {
         val root = GuardPlatforms.gameDir().toFile()
         val out = ArrayList<FolderEntry>()
-        for (target in targets) {
+        val permitted = setOf("", "mods", "config", "logs", "versions", "screenshots")
+        val base = root.toPath().toRealPath()
+        for (target in targets.distinct()) {
+            if (target !in permitted) continue
             val dir = if (target.isBlank()) root else File(root, target)
+            val real = runCatching { dir.toPath().toRealPath() }.getOrNull() ?: continue
+            if (real != base.resolve(target)) continue
             val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
             var n = 0
             for (c in children) {
+                if (java.nio.file.Files.isSymbolicLink(c.toPath())) continue
+                if (runCatching { c.toPath().toRealPath() }.getOrNull() != real.resolve(c.name)) continue
                 if (n >= capFor(target)) break
                 // 根目录只挑「值得看的」：jar/exe/脚本 + 常见工具目录，别把 saves/ 整个端上来
                 if (target.isBlank() && c.isDirectory) continue

@@ -83,170 +83,6 @@ class ServerKeyPair(private val path: Path) {
 }
 
 /**
- * 哈希锁白名单。条目 = 一个「已知干净」的 mod 文件（id + version + sha256）。
- *
- * `approved` 区分「服主点过头的」和「自动学来的」：
- * 后者默认放行（学习期），`hashlockRequireReview=true` 时拦着等审核。
- */
-class WhitelistStore(private val path: Path) {
-
-    data class Entry(
-        val modId: String,
-        val version: String,
-        val sha256: String,
-        val note: String = "",
-        val approved: Boolean = false,
-        val addedAt: Long = System.currentTimeMillis(),
-    )
-
-    @Volatile
-    var entries: List<Entry> = emptyList()
-        private set
-
-    fun load() {
-        if (!Files.isRegularFile(path)) {
-            entries = emptyList()
-            return
-        }
-        entries = runCatching {
-            val text = Files.readString(path, Charsets.UTF_8)
-            val arr = com.google.gson.JsonParser.parseString(text).takeIf { it.isJsonArray }?.asJsonArray
-            arr?.map { el ->
-                val o = el.asJsonObject
-                Entry(
-                    modId = o.get("modId")?.asString ?: "",
-                    version = o.get("version")?.asString ?: "",
-                    sha256 = o.get("sha256")?.asString ?: "",
-                    note = o.get("note")?.asString ?: "",
-                    approved = o.get("approved")?.asBoolean ?: false,
-                    addedAt = o.get("addedAt")?.asLong ?: System.currentTimeMillis(),
-                )
-            } ?: emptyList()
-        }.getOrElse { emptyList() }
-    }
-
-    fun save() {
-        Files.createDirectories(path.parent)
-        val arr = com.google.gson.JsonArray()
-        for (e in entries) {
-            arr.add(
-                com.google.gson.JsonObject().apply {
-                    addProperty("modId", e.modId)
-                    addProperty("version", e.version)
-                    addProperty("sha256", e.sha256)
-                    addProperty("note", e.note)
-                    addProperty("approved", e.approved)
-                    addProperty("addedAt", e.addedAt)
-                }
-            )
-        }
-        Files.writeString(path, arr.toString(), Charsets.UTF_8)
-    }
-
-    /** 把报告里没见过的 mod 学进来（待审）。返回新学到的条目数。 */
-    fun learn(report: ClientReport): Int {
-        val known = entries.map { it.sha256 }.toHashSet()
-        var added = 0
-        for (m in report.mods) {
-            val h = m.sha256 ?: continue
-            if (h in known) continue
-            entries = entries + Entry(m.id, m.version, h, note = "auto-learned")
-            added++
-        }
-        if (added > 0) save()
-        return added
-    }
-
-    fun approve(modId: String): Int {
-        var n = 0
-        entries = entries.map {
-            if (it.modId.equals(modId, ignoreCase = true) && !it.approved) {
-                n++
-                it.copy(approved = true)
-            } else it
-        }
-        if (n > 0) save()
-        return n
-    }
-
-    fun approveAll(): Int {
-        var n = 0
-        entries = entries.map { if (!it.approved) { n++; it.copy(approved = true) } else it }
-        if (n > 0) save()
-        return n
-    }
-
-    fun remove(modId: String): Int {
-        val before = entries.size
-        entries = entries.filterNot { it.modId.equals(modId, ignoreCase = true) }
-        val n = before - entries.size
-        if (n > 0) save()
-        return n
-    }
-
-    fun add(modId: String, version: String, sha256: String, note: String = "", approved: Boolean = true): Boolean {
-        if (entries.any { it.sha256 == sha256 }) return false
-        entries = entries + Entry(modId, version, sha256, note, approved)
-        save()
-        return true
-    }
-
-    fun pendingCount(): Int = entries.count { !it.approved }
-
-    /** 导入客户端导出的清单 JSON（[{modId, version, sha256, file}]），全部按待审导入。 */
-    fun importJson(json: String): Int {
-        val arr = com.google.gson.JsonParser.parseString(json).takeIf { it.isJsonArray }?.asJsonArray ?: return 0
-        var n = 0
-        for (el in arr) {
-            val o = el.asJsonObject
-            val id = o.get("modId")?.asString ?: continue
-            val h = o.get("sha256")?.asString ?: continue
-            if (add(id, o.get("version")?.asString ?: "", h, note = "imported", approved = false)) n++
-        }
-        return n
-    }
-
-    /** 导出清单 JSON（供别的服主/备份用）。 */
-    fun exportJson(): String {
-        val arr = com.google.gson.JsonArray()
-        for (e in entries) {
-            arr.add(
-                com.google.gson.JsonObject().apply {
-                    addProperty("modId", e.modId)
-                    addProperty("version", e.version)
-                    addProperty("sha256", e.sha256)
-                    addProperty("note", e.note)
-                    addProperty("approved", e.approved)
-                    addProperty("addedAt", e.addedAt)
-                }
-            )
-        }
-        return arr.toString()
-    }
-
-    /** 比对一份客户端清单。 */
-    fun match(report: ClientReport): Verdict {
-        val byHash = entries.associateBy { it.sha256 }
-        val manifest = report.mods.mapNotNull { it.sha256 }.toHashSet()
-        val unknown = report.mods.filter { (it.sha256 ?: "") !in byHash }
-        val unapproved = report.mods.filter { byHash[it.sha256]?.approved == false }
-        val missing = entries.filter { it.approved && it.sha256 !in manifest }
-        return Verdict(unknown, unapproved, missing)
-    }
-
-    class Verdict(
-        /** 报告里有、白名单里完全没有的 mod。 */
-        val unknown: List<ModEntry>,
-        /** 在白名单里但还没批准的 mod。 */
-        val unapproved: List<ModEntry>,
-        /** 批准过、但这次报告里没出现的 mod（被下了/被换了）。 */
-        val missing: List<Entry>,
-    ) {
-        fun clean(): Boolean = unknown.isEmpty() && unapproved.isEmpty() && missing.isEmpty()
-    }
-}
-
-/**
  * 会话状态机 + 握手/校验核心。
  *
  * ## 一个玩家的 guard 生命周期
@@ -273,7 +109,7 @@ class GuardSessions(private val hub: GuardHub) {
 
     class Session(val player: GPlayer) {
         var state: State = State.CHALLENGE_SENT
-        val nonce: ByteArray = GCrypto.randomBytes(16)
+        var nonce: ByteArray = GCrypto.randomBytes(16)
         var keyBox: SecretBox? = null
         var report: ClientReport? = null
         var failCount: Int = 0
@@ -315,7 +151,10 @@ class GuardSessions(private val hub: GuardHub) {
         val s = Session(player)
         sessions[player.uuid] = s
         scheduleRechallenge(s)
-        sendChallenge(s)
+        if (runCatching { sendChallenge(s) }.isFailure) {
+            fail(s, "客户端握手请求发送失败", "challenge_error")
+            return
+        }
         hub.audit("guard_join", actor = player.name, target = player.uuid, ip = player.ip)
     }
 
@@ -358,9 +197,12 @@ class GuardSessions(private val hub: GuardHub) {
     fun onMessage(player: GPlayer, msgId: String, body: ByteArray) {
         val s = sessions[player.uuid] ?: return
         when (msgId) {
-            GuardMsg.AUTH -> handleAuth(s, body)
+            GuardMsg.AUTH -> runCatching { handleAuth(s, body) }.onFailure {
+                fail(s, "握手处理失败，请重新连接", "bad_auth")
+            }
             // 会话期消息：整条 body 先用会话密钥解开（认证失败 = 篡改），再解码业务字段
             GuardMsg.KEEPALIVE_ACK, GuardMsg.SCREEN_CHUNK, GuardMsg.DEEP_SCAN_RESULT -> {
+                if (s.state != State.VERIFIED) return
                 val plain = open(s, msgId, body) ?: run {
                     hub.logWarn("guard: ${player.name} 的 $msgId 解密失败（疑被篡改）")
                     return
@@ -374,7 +216,7 @@ class GuardSessions(private val hub: GuardHub) {
             else -> {
                 // 蜜罐命中：对「服务端下发过、真 agent 永远不应答」的诱饵 id 有了回音，
                 // 唯一解释是这端的协议层不是真 agent（剥检测留转发壳 / 山寨实现）。
-                // 按 fail 处置（截图取证 + 踢/封），话术走 stealth 通用文案不露蜜罐存在。
+                // 按 fail 处置，话术走 stealth 通用文案不露蜜罐存在。
                 if (msgId in s.honeypotIssued) {
                     fail(s, "客户端校验失败", "honeypot_hit")
                     return
@@ -436,7 +278,12 @@ class GuardSessions(private val hub: GuardHub) {
 
         s.keyBox = box
         s.report = report
-        verify(s, report)
+        try {
+            verify(s, report)
+        } catch (e: Exception) {
+            hub.logWarn("guard: 校验处理异常 ${e.javaClass.simpleName}")
+            fail(s, "校验处理异常，请重试或联系管理员", "verification_error")
+        }
     }
 
     /** 校验报告 → 通过/失败。策略分歧全在这一个函数里。 */
@@ -480,24 +327,35 @@ class GuardSessions(private val hub: GuardHub) {
             return
         }
 
-        // 5) 哈希锁比对
+        if (hub.bans.checkAndEnforce(s.player, report.fingerprint) != null) {
+            s.state = State.FAILED
+            sessions.remove(s.player.uuid, s)
+            s.wipe()
+            return
+        }
         if (cfg.integrityModeEnum() == IntegrityMode.HASH_LOCK) {
+            if (report.mods.isEmpty()) {
+                fail(s, "模组清单为空，请检查 Guard 客户端与加载器", "whitelist_empty")
+                return
+            }
             val verdict = hub.whitelist.match(report)
             if (!verdict.clean()) {
-                if (verdict.unknown.isEmpty() && verdict.missing.isEmpty() && verdict.unapproved.isNotEmpty()) {
-                    // 全是「学来了但没批准」的新组合
-                    if (cfg.hashlockRequireReview) {
-                        fail(s, "客户端模组组合等待审核，请联系服主批准白名单", "whitelist_pending")
+                if (verdict.unknown.isNotEmpty() && cfg.hashlockAutoLearn) {
+                    val added = hub.changeWhitelist("auto_learn", "system", s.player.name) {
+                        hub.whitelist.learn(report)
+                    }
+                    if (added < 0) {
+                        fail(s, "白名单待审记录保存失败，请联系管理员", "whitelist_error")
                         return
                     }
-                } else {
-                    val extra = (verdict.unknown.map { it.id } + verdict.missing.map { it.modId })
-                        .distinct().joinToString("、")
-                    fail(s, "客户端模组与服务器白名单不一致：$extra", "whitelist_mismatch")
-                    return
                 }
+                if (verdict.missing.isNotEmpty() || (!cfg.hashlockAutoLearn && verdict.unknown.isNotEmpty())) {
+                    fail(s, "模组与白名单不符，请核对整合包或联系管理员", "whitelist_mismatch")
+                } else {
+                    fail(s, "模组待管理员审核，批准后请重新连接", "whitelist_pending")
+                }
+                return
             }
-            if (cfg.hashlockAutoLearn) hub.whitelist.learn(report)
         }
 
         // 6) 通过
@@ -520,53 +378,42 @@ class GuardSessions(private val hub: GuardHub) {
         s.nextRechallengeAt = System.currentTimeMillis() + (min + kotlin.random.Random.nextInt(max - min + 1)) * 1000L
     }
 
-    /**
-     * 失败处置：静默连拍取证 → 按策略踢/封 → 审计 + 只把真实原因给管理员。
-     *
-     * 玩家侧永远只看到一句「环境校验未通过」—— 不透露检测到了什么、
-     * 甚至连"我们检测了"都不说破。真实原因进审计和在线管理员私信。
-     */
     fun fail(s: Session, reason: String, code: String) {
         if (s.state == State.FAILED || s.state == State.CLOSED) return
         s.state = State.FAILED
         s.failCount++
-
         val cfg = hub.config
-        val ban = cfg.failActionEnum() == FailAction.KICK_AND_BAN ||
-            (cfg.integrityMaxFailsBeforeBan in 1..s.failCount)
-
-        hub.audit(
-            "guard_fail", actor = s.player.name, target = s.player.uuid, ip = s.player.ip,
-            detail = mapOf(
-                "code" to code, "reason" to reason, "fails" to s.failCount,
-                "ban" to ban, "mode" to cfg.integrityMode,
-            ),
-        )
-
-        // 先取证再踢：静默连拍，全程无闪光无提示
-        if (cfg.screenshotEnabled && cfg.screenshotAutoOnFail) {
-            hub.screenshots.requestBurst(s.player, "校验失败取证：$reason", admin = "auto", session = s)
+        val attempt = GuardPolicy.allowBan(code) && (cfg.failActionEnum() == FailAction.KICK_AND_BAN ||
+            cfg.integrityMaxFailsBeforeBan in 1..s.failCount)
+        val outcome = runCatching {
+            if (attempt) hub.bans.banFromSession(s, reason.take(200), admin = "auto") else 0
         }
-
-        if (ban) {
-            hub.bans.banFromSession(s, reason, admin = "auto")
+        val banned = outcome.getOrDefault(0) > 0
+        val action = when {
+            outcome.isFailure -> "封禁写入异常，请核对数据库"
+            banned -> "已封禁"
+            else -> "拒绝本次连接"
         }
-
-        // 玩家看到的话术：静默模式只说"校验未通过"，不说漏了什么
-        val shown = if (cfg.stealthGenericKick) {
-            if (ban) "【安全校验】客户端环境校验未通过，此设备已被限制登录（请联系服务器管理员）"
-            else "【安全校验】客户端环境校验未通过（请联系服务器管理员）"
-        } else {
-            if (ban) "【反作弊】$reason（已封禁此机器，申诉请联系服主）" else "【反作弊】$reason"
+        val hint = when (code) {
+            "no_agent", "proto_mismatch" -> "请安装与游戏版本、加载器匹配的 Guard 客户端包（client），服务端包需配套 Core"
+            else -> if (code.startsWith("whitelist_") || !cfg.stealthGenericKick) reason.take(240)
+                    else "校验未通过，请重试或联系管理员"
         }
-        hub.server.disconnect(s.player, shown)
-
-        // 真实原因只进管理员渠道 —— 静默模式的核心
-        hub.server.notifyAdmins("guard ${s.player.name} 校验失败[$code]：$reason${if (ban) "（已封禁）" else ""}")
-
-        hub.channel.send(s.player, GuardMsg.RESULT, Result(false, code, shown, if (ban) "ban" else "kick").encode())
-        sessions.remove(s.player.uuid)
-        s.wipe()
+        val shown = "【安全校验】$hint（$action）"
+        try {
+            hub.audit("guard_fail", actor = s.player.name, target = s.player.uuid, ip = s.player.ip,
+                detail = mapOf("code" to code, "reason" to reason.take(512), "fails" to s.failCount,
+                    "ban" to banned, "result" to action, "mode" to cfg.integrityMode,
+                    "screenshot" to "not_requested"))
+            runCatching {
+                hub.channel.send(s.player, GuardMsg.RESULT, Result(false, code, shown, if (banned) "ban" else "kick").encode())
+            }.onFailure { hub.logWarn("guard: 无法发送失败回执 $code") }
+            hub.server.notifyAdmins("guard ${s.player.name} 校验失败[$code]：${reason.take(240)}（$action）")
+        } finally {
+            sessions.remove(s.player.uuid, s)
+            s.wipe()
+            hub.server.disconnect(s.player, shown)
+        }
     }
 
     // ---------- 保活 ----------
@@ -619,7 +466,7 @@ class GuardSessions(private val hub: GuardHub) {
                         fail(s, "反作弊客户端无响应", "keepalive_timeout")
                         continue
                     }
-                    sendKeepalive(s)
+                    if (s.lastKeepaliveNonce == null) sendKeepalive(s)
                 }
             }
 
@@ -627,16 +474,16 @@ class GuardSessions(private val hub: GuardHub) {
             // 这是「进服时干净、开局后作弊」的克星 —— 作弊时机再巧也躲不过随机复检。
             if (cfg.rechallengeEnabled && s.nextRechallengeAt in 1..now) {
                 s.state = State.CHALLENGE_SENT
-                sendChallenge(s, fullRescan = cfg.rechallengeFullRescan)
+                s.wipe()
+                s.report = null
+                s.nonce = GCrypto.randomBytes(16)
+                if (runCatching { sendChallenge(s, fullRescan = cfg.rechallengeFullRescan) }.isFailure) {
+                    fail(s, "复检请求发送失败", "challenge_error")
+                    continue
+                }
                 // 复检宽限期更长：全量重算几百个 mod 哈希要时间（sendChallenge 会按
                 // 进服宽限期设 deadline，这里覆盖掉）
                 s.deadline = now + cfg.rechallengeGraceSeconds * 1000L
-                // 复检时按概率顺手截图：作弊中的客户端大概率正挂着 overlay
-                if (cfg.rechallengeScreenshotChance > 0 &&
-                    kotlin.random.Random.nextInt(100) < cfg.rechallengeScreenshotChance
-                ) {
-                    hub.screenshots.request(s.player, "复检抽查", admin = "auto", session = s)
-                }
                 hub.audit(
                     "guard_rechallenge", actor = "system", target = s.player.name, ip = s.player.ip,
                     detail = mapOf("fullRescan" to cfg.rechallengeFullRescan),

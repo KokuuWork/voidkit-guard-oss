@@ -75,7 +75,26 @@ class GuardHub {
         detail: Map<String, Any?> = emptyMap(),
     ) {
         if (!started) return
-        db.offerAudit(GuardAudit.row(type, actor, target, ip, detail))
+        if (!db.offerAudit(GuardAudit.row(type, actor, target, ip, detail))) {
+            logWarn("guard: 审计队列已满 type=$type actor=$actor target=$target result=${detail["result"]} count=${detail["count"]} code=${detail["code"]}")
+        }
+    }
+
+    fun changeWhitelist(action: String, actor: String, target: String, change: () -> Int): Int {
+        val result = runCatching(change)
+        val count = result.getOrDefault(0)
+        val status = when {
+            result.isFailure -> "failed"
+            count == 0 -> "unchanged"
+            else -> "changed"
+        }
+        audit("whitelist_$action", actor, target, detail = mapOf(
+            "count" to count, "result" to status, "error" to result.exceptionOrNull()?.javaClass?.simpleName))
+        if (result.isFailure) {
+            logWarn("guard: 白名单 $action 失败，检查条目格式、容量和文件权限 ($actor)")
+            return -1
+        }
+        return count
     }
 
     /** 握手通过：落身份档案 → 审计 → 撞库检查（封禁可能在 auth 之后才生效）。 */
@@ -96,7 +115,5 @@ class GuardHub {
 
             ),
         )
-        // auth 之后才拿到完整指纹 —— 这时再撞一次库（登录时只撞了 IP/UUID）
-        bans.checkAndEnforce(s.player, report.fingerprint)
     }
 }

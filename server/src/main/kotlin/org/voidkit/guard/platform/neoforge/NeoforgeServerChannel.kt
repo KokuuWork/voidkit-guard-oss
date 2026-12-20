@@ -24,7 +24,10 @@ class NeoforgeServerChannel : GChannel {
     override fun send(player: GPlayer, msgId: String, body: ByteArray) {
         val sp = (player as? NeoforgePlayer)?.unwrap() ?: return
         val conn = sp.connection ?: return // 已断线的玩家：静默丢弃，不炸
-        PacketDistributor.sendToPlayer(sp, GuardWirePayload(GuardWire(msgId, body)))
+        val payload = GuardWirePayload(GuardWire(msgId, body))
+        // 非 Agent 客户端没有协商这个通道。校验超时和拒绝仍由原会话流程处理。
+        if (!conn.hasChannel(payload)) return
+        PacketDistributor.sendToPlayer(sp, payload)
     }
 
     /** 服务端进程里没人调它；保留空实现以完整实现接口。 */
